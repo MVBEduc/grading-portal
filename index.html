@@ -2309,16 +2309,7 @@
   }
 
   function exportAllPortalBackup() {
-    const workspaces = {};
-    profiles.forEach(p => {
-      workspaces[p.storageKey] = getProfileData(p);
-    });
-    const bundle = {
-      portalVersion: "2.1",
-      exportedAt: new Date().toISOString(),
-      profiles,
-      workspaces
-    };
+    const bundle = buildFullPortalBundle();
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
