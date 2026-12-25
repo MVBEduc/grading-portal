@@ -1,4 +1,4 @@
-const CACHE_NAME = "unified-grading-portal-v3.10.6-shell-v3.10.6";
+const CACHE_NAME = "unified-grading-portal-v3.10.7-shell-v3.10.7";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",

@@ -3260,6 +3260,124 @@
       host.saveZipScanData("sct", { assessments: outSct.map(a => ({ ...a, scans: (a.scans || []).map(_ocsStripScan) })), trash: sctTrash });
       host.saveZipScanData("icsj", { assessments: outIcsj.map(a => ({ ...a, scans: (a.scans || []).map(_ocsStripScan) })), trash: icsjTrash });
 
+      
+      // 6b. Pull AttendScan Attendance & Recitation records (SCT-SED + IC-SJ)
+      let attSyncedCount = 0;
+      let recSyncedCount = 0;
+      try {
+        const sctRaw0 = safeGet("sct_grading_system_v1");
+        const sctState0 = sctRaw0 ? JSON.parse(sctRaw0) : null;
+        const icsjRaw0 = safeGet("deped_icsj_grading_v2");
+        const icsjState0 = icsjRaw0 ? JSON.parse(icsjRaw0) : null;
+        let sctDirty = false;
+        let icsjDirty = false;
+
+        const getIcsjClasses = (st) => {
+          if (!st) return [];
+          if (st.archives && typeof st.archives === "object") {
+            const ak = st.activeArchiveKey || st.activeSy || Object.keys(st.archives)[0];
+            if (st.archives[ak] && Array.isArray(st.archives[ak].classes)) return st.archives[ak].classes;
+          }
+          return Array.isArray(st.classes) ? st.classes : [];
+        };
+
+        // Pull attendance_sessions
+        const attSnap = await userRef.collection("attendance_sessions").get();
+        attSnap.forEach(doc => {
+          const d = doc.data() || {};
+          if (!d.classId || !d.date || !d.records) return;
+          if (d.school === "icsj" && icsjState0) {
+            const cls = getIcsjClasses(icsjState0).find(c => c && c.id === d.classId);
+            if (!cls) return;
+            cls.attDates = Array.isArray(cls.attDates) ? cls.attDates : [];
+            if (!cls.attDates.includes(d.date)) { cls.attDates.push(d.date); cls.attDates.sort(); }
+            cls.attendance = cls.attendance || {};
+            cls.attendance[d.date] = cls.attendance[d.date] || {};
+            Object.keys(d.records).forEach(sid => {
+              cls.attendance[d.date][sid] = d.records[sid];
+            });
+            icsjDirty = true;
+            attSyncedCount++;
+          } else if (sctState0 && Array.isArray(sctState0.classes)) {
+            const cls = sctState0.classes.find(c => c && c.id === d.classId);
+            if (!cls) return;
+            cls.attendance = cls.attendance || { sessions: [] };
+            cls.attendance.sessions = Array.isArray(cls.attendance.sessions) ? cls.attendance.sessions : [];
+            const tLabelMap = { prelim: "Prelim", midterm: "Midterm", final: "Final" };
+            const tLabel = tLabelMap[String(d.term || "prelim").toLowerCase()] || d.term || "Prelim";
+            let ses = cls.attendance.sessions.find(s => s.date === d.date && String(s.term || "").toLowerCase() === tLabel.toLowerCase());
+            if (!ses) {
+              ses = { id: "ses_as_" + d.date + "_" + tLabel.toLowerCase(), date: d.date, term: tLabel, topic: "AttendScan Check-In", locked: false, records: {}, notes: {} };
+              cls.attendance.sessions.push(ses);
+              cls.attendance.sessions.sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+            }
+            ses.records = ses.records || {};
+            Object.keys(d.records).forEach(sid => { ses.records[sid] = d.records[sid]; });
+            sctDirty = true;
+            attSyncedCount++;
+          }
+        });
+
+        // Pull recitation_records
+        const recSnap = await userRef.collection("recitation_records").get();
+        recSnap.forEach(doc => {
+          const d = doc.data() || {};
+          if (!d.classId || !d.computedGrades) return;
+          if (d.school === "icsj" && icsjState0) {
+            const cls = getIcsjClasses(icsjState0).find(c => c && c.id === d.classId);
+            if (!cls || !Array.isArray(cls.terms)) return;
+            const tIdx = Number(d.term) || 0;
+            const tObj = cls.terms[tIdx];
+            if (!tObj) return;
+            const crit = d.icsjCrit || "ptAff";
+            const colIdx = Math.max(0, Number(d.icsjCol) || 0);
+            tObj.hps = tObj.hps || {};
+            tObj.hps[crit] = Array.isArray(tObj.hps[crit]) ? tObj.hps[crit] : [];
+            while (tObj.hps[crit].length <= colIdx) tObj.hps[crit].push(null);
+            if (!tObj.hps[crit][colIdx]) tObj.hps[crit][colIdx] = 100;
+            tObj.visibleCols = tObj.visibleCols || {};
+            if ((Number(tObj.visibleCols[crit]) || 0) <= colIdx) tObj.visibleCols[crit] = colIdx + 1;
+            tObj.scores = tObj.scores || {};
+            Object.keys(d.computedGrades).forEach(sid => {
+              tObj.scores[sid] = tObj.scores[sid] || {};
+              tObj.scores[sid][crit] = Array.isArray(tObj.scores[sid][crit]) ? tObj.scores[sid][crit] : [];
+              while (tObj.scores[sid][crit].length <= colIdx) tObj.scores[sid][crit].push(null);
+              tObj.scores[sid][crit][colIdx] = Number(d.computedGrades[sid]);
+            });
+            icsjDirty = true;
+            recSyncedCount++;
+          } else if (sctState0 && Array.isArray(sctState0.classes)) {
+            const cls = sctState0.classes.find(c => c && c.id === d.classId);
+            if (!cls) return;
+            const tKey = String(d.term || "prelim").toLowerCase();
+            if (!cls.grades || !cls.grades[tKey]) return;
+            const tData = cls.grades[tKey];
+            tData.assessments = Array.isArray(tData.assessments) ? tData.assessments : [];
+            let rec1 = tData.assessments.find(a => a.criterion === "recitation" && String(a.title || "").trim().toLowerCase() === "recitation 1")
+              || tData.assessments.find(a => a.criterion === "recitation");
+            if (!rec1) {
+              rec1 = { id: "a_rec1_" + tKey, criterion: "recitation", title: "Recitation 1", total: 100, topic: "AttendScan Recitation", date: new Date().toISOString().slice(0,10) };
+              tData.assessments.push(rec1);
+            }
+            tData.scores = tData.scores || {};
+            Object.keys(d.computedGrades).forEach(sid => {
+              tData.scores[sid] = tData.scores[sid] || {};
+              tData.scores[sid][rec1.id] = Number(d.computedGrades[sid]);
+            });
+            sctDirty = true;
+            recSyncedCount++;
+          }
+        });
+
+        if (sctDirty && sctState0) safeSet("sct_grading_system_v1", JSON.stringify(sctState0));
+        if (icsjDirty && icsjState0) safeSet("deped_icsj_grading_v2", JSON.stringify(icsjState0));
+        if (attSyncedCount || recSyncedCount) {
+          _ocsLog(`AttendScan pulled: ${attSyncedCount} attendance session(s), ${recSyncedCount} recitation record(s). Refresh tab to view.`, true);
+        }
+      } catch (asErr) {
+        _ocsLog("AttendScan pull warning: " + (asErr && asErr.message ? asErr.message : String(asErr)), true);
+      }
+
       safeSet(_OCS_LAST_SYNC_KEY, String(Date.now()));
       _ocsLog(
         `Sync complete! Pulled ${pulledNewAssess} new exam(s), pushed ${pushedNewAssess} new / ${pushedUpdatedAssess} updated exam(s), merged ${mergedNewScans} scan(s), trashed/pruned ${removedTrashed}. Photos: ${photosPulled} pulled, ${photosPushed} uploaded, ${photosSkipped} already synced.`,
